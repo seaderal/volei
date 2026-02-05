@@ -1,0 +1,109 @@
+name: Deploy Nuxt para ECS
+
+on:
+  push:
+    branches: [master]
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+  CONTAINER_NAME: site
+  ECS_CLUSTER_NAME: ${{ vars.ECS_CLUSTER_NAME }}
+  ECS_SERVICE_NAME: ${{ vars.ECS_SERVICE_NAME }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout o código
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciais da AWS
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login no Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build e push da imagem Docker
+        run: |
+          docker build -t $ECR_REPOSITORY:latest .
+          docker push $ECR_REPOSITORY:latest
+
+      - name: Renderizar task definition do Nuxt
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ env.ECR_REPOSITORY }}:latest
+          environment-variables: |
+            NUXT_PUBLIC_API_DATASCORE=${{ vars.NUXT_PUBLIC_API_DATASCORE }}
+            NUXT_HOST=${{ vars.NUXT_HOST }}
+            NUXT_PORT=${{ vars.NUXT_PORT }}
+            NUXT_OAUTH_GOOGLE_CLIENT_ID=${{ secrets.NUXT_OAUTH_GOOGLE_CLIENT_ID }}
+            NUXT_OAUTH_GOOGLE_CLIENT_SECRET=${{ secrets.NUXT_OAUTH_GOOGLE_CLIENT_SECRET }}
+            NUXT_SESSION_PASSWORD=${{ secrets.NUXT_SESSION_PASSWORD }}
+
+      - name: Atualizar ECS service do Nuxt
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE_NAME }}
+          cluster: ${{ env.ECS_CLUSTER_NAME }}
+          wait-for-service-stability: true
+
+      - name: Apagar imagens antigas no ECR (manter as 2 mais recentes)
+        run: |
+          echo "🔄 Limpando imagens antigas no ECR..."
+          REPO_NAME=$(echo $ECR_REPOSITORY | cut -d'/' -f2)
+
+          IMAGE_DIGESTS=$(aws ecr describe-images \
+            --repository-name $REPO_NAME \
+            --region $AWS_REGION \
+            --query 'sort_by(imageDetails,& imagePushedAt)[*].imageDigest' \
+            --output text)
+
+          KEEP_DIGESTS=$(echo "$IMAGE_DIGESTS" | tail -n 2)
+
+          for digest in $IMAGE_DIGESTS; do
+            if ! echo "$KEEP_DIGESTS" | grep -q "$digest"; then
+              echo "🗑 Excluindo imagem antiga: $digest"
+              aws ecr batch-delete-image \
+                --repository-name $REPO_NAME \
+                --image-ids imageDigest=$digest \
+                --region $AWS_REGION
+            else
+              echo "✅ Mantendo imagem recente: $digest"
+            fi
+          done
+
+      - name: Apagar revisões antigas da Task Definition (manter as 2 mais recentes)
+        run: |
+          echo "🔄 Limpando revisões antigas da Task Definition..."
+          FAMILY_NAME=${{ env.CONTAINER_NAME }}-task
+
+          REVISION_ARNS=$(aws ecs list-task-definitions \
+            --family-prefix $FAMILY_NAME \
+            --sort DESC \
+            --region $AWS_REGION \
+            --output text \
+            --query 'taskDefinitionArns')
+
+          KEEP_REVISIONS=$(echo "$REVISION_ARNS" | head -n 2)
+
+          for arn in $REVISION_ARNS; do
+            if ! echo "$KEEP_REVISIONS" | grep -q "$arn"; then
+              echo "🗑 Excluindo Task Definition antiga: $arn"
+              aws ecs deregister-task-definition --task-definition $arn --region $AWS_REGION
+            else
+              echo "✅ Mantendo Task Definition recente: $arn"
+            fi
+          done
